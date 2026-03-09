@@ -1,0 +1,6 @@
+PyQt6
+pyperclip
+requests
+pyautogui
+pynput
+keyboard
