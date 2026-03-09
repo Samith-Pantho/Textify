@@ -1,7 +1,7 @@
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTextEdit,
     QPushButton, QComboBox, QLabel, QStyle, QApplication,
-    QGridLayout, QProgressBar, QGraphicsBlurEffect
+    QGridLayout, QProgressBar, QGraphicsBlurEffect, QStackedWidget
 )
 
 from PyQt6.QtGui import QPalette, QPainter, QPen, QColor
@@ -11,9 +11,13 @@ import pyperclip
 import pyautogui
 import time
 
-from ollama_client import OllamaClient
+import qtawesome as qta
+from llm_client import LLMClient
 from prompts import PROMPTS, get_prompt
 from utils.model_fetcher import get_available_models
+from utils.config_manager import ConfigManager
+from ui.settings_window import SettingsWindow
+from ui.message_view import MessageView
 
 
 class CircularProgress(QWidget):
@@ -51,47 +55,45 @@ class CircularProgress(QWidget):
 class WorkerThread(QThread):
     finished = pyqtSignal(str)
 
-    def __init__(self, client, model, prompt):
+    def __init__(self, client, prompt):
         super().__init__()
         self.client = client
-        self.model = model
         self.prompt = prompt
 
     def run(self):
-        response = self.client.generate(self.model, self.prompt)
+        response = self.client.generate(self.prompt)
         self.finished.emit(response if response else "")
 
 
 class ResultWindow(QWidget):
 
-    def __init__(self, floating_btn=None):
+    def __init__(self):
         super().__init__()
 
-        self.client = OllamaClient()
-        self.floating_btn = floating_btn
+        self._load_llm_client()
         self.original_text = ""
         self.current_theme = None
         self._drag_pos = None
         self._is_capturing = False 
+        self._prev_stack_index = 0
+        self._is_quitting = False
+
+        self.setWindowTitle("✨ Textify AI")
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint & ~Qt.WindowType.WindowMaximizeButtonHint)
 
         self.setup_ui()
         self.apply_theme()
-        self.center_window()
+        self.position_bottom_right()
 
-    def center_window(self):
-        screen = QApplication.primaryScreen().geometry()
+    def position_bottom_right(self):
+        screen = QApplication.primaryScreen().availableGeometry()
+        margin = 10
         self.move(
-            screen.width() // 2 - self.width() // 2,
-            screen.height() // 2 - self.height() // 2
+            screen.width() - self.width() - margin,
+            screen.height() - self.height() - margin
         )
 
-    def event(self, event):
-        if event.type() == QEvent.Type.WindowDeactivate:
-            if not self._is_capturing:
-                self.hide()
-                if self.floating_btn:
-                    self.floating_btn.show()
-        return super().event(event)
+
 
     def is_dark_mode(self):
         palette = self.palette()
@@ -161,10 +163,6 @@ class ResultWindow(QWidget):
         """)
 
     def setup_ui(self):
-        self.setWindowFlags(
-            Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.FramelessWindowHint
-        )
         self.setFixedSize(580, 390)
 
         self.layout_container = QVBoxLayout()
@@ -181,31 +179,37 @@ class ResultWindow(QWidget):
         self.title_bar.setCursor(Qt.CursorShape.SizeAllCursor)
         title_layout = QHBoxLayout(self.title_bar)
         title_layout.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("✨ Textify AI")
+
+        # Title label
+        title = QLabel("")
         title.setStyleSheet("font-weight:bold; color:#888;")
         title_layout.addWidget(title)
         title_layout.addStretch()
 
-        style = self.style()
-        self.min_btn = QPushButton()
-        self.min_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.min_btn.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_TitleBarMinButton))
-        self.min_btn.setFixedSize(28, 28)
-        self.min_btn.clicked.connect(self.showMinimized)
+        # Settings button
+        self.settings_btn = QPushButton()
+        self.settings_btn.setIcon(qta.icon('fa5s.cog', color='#888'))
+        self.settings_btn.setFixedSize(28, 28)
+        self.settings_btn.setToolTip("Settings")
+        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_btn.clicked.connect(self.open_settings)
 
-        self.quit_btn = QPushButton()
-        self.quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.quit_btn.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogCancelButton))
-        self.quit_btn.setFixedSize(28, 28)
-        self.quit_btn.clicked.connect(QApplication.instance().quit)
+        # Logout button 
+        self.logout_btn = QPushButton()
+        self.logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.logout_btn.setIcon(qta.icon('fa5s.sign-out-alt', color='#888'))
+        self.logout_btn.setFixedSize(28, 28)
+        self.logout_btn.setToolTip("Logout / Close")
+        self.logout_btn.clicked.connect(self.quit_app)
 
-        title_layout.addWidget(self.min_btn)
-        title_layout.addWidget(self.quit_btn)
+        title_layout.addWidget(self.settings_btn)
+        title_layout.addWidget(self.logout_btn)
+
         self.content_layout.addWidget(self.title_bar)
 
-        self.title_bar.mousePressEvent = self.title_mouse_press
-        self.title_bar.mouseMoveEvent = self.title_mouse_move
-        self.title_bar.mouseReleaseEvent = self.title_mouse_release
+        # Ensure title label allows dragging
+        title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.title_bar.setCursor(Qt.CursorShape.SizeAllCursor)
 
         # ---------- CONTROLS ----------
         control_row = QHBoxLayout()
@@ -226,12 +230,7 @@ class ResultWindow(QWidget):
         self.model_combo = QComboBox()
         self.model_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.model_combo.view().setCursor(Qt.CursorShape.PointingHandCursor)
-        models = get_available_models()
-        # Capitalize Model names
-        if models:
-            self.model_combo.addItems([m.capitalize() for m in models])
-        else:
-            self.model_combo.addItems(["Llama3"])
+        self._refresh_models()
         model_layout.addWidget(self.model_combo)
         control_row.addLayout(model_layout)
         self.content_layout.addLayout(control_row)
@@ -255,7 +254,21 @@ class ResultWindow(QWidget):
         bottom_row.addWidget(self.generate_btn)
         self.content_layout.addLayout(bottom_row)
 
-        self.layout_container.addWidget(self.content_widget)
+        # --- SETTINGS VIEW ---
+        self.settings_view = SettingsWindow(self)
+        self.settings_view.back_signal.connect(self.close_settings)
+
+        # --- STACKED WIDGET ---
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.content_widget)
+        self.stack.addWidget(self.settings_view)
+        
+        # --- MESSAGE VIEW ---
+        self.message_view = MessageView(self)
+        self.message_view.closed_signal.connect(self.close_internal_message)
+        self.stack.addWidget(self.message_view)
+
+        self.layout_container.addWidget(self.stack)
         
         # ---------- OVERLAY BUTTONS (Child of Window for visibility) ----------
         self.overlay_widget = QWidget(self)
@@ -266,7 +279,7 @@ class ResultWindow(QWidget):
         self.copy_btn = QPushButton()
         self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.copy_btn.setObjectName("ActionOverlayBtn")
-        self.copy_btn.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
+        self.copy_btn.setIcon(qta.icon('fa5s.copy', color='white'))
         self.copy_btn.setFixedSize(32, 32)
         self.copy_btn.setToolTip("Copy results")
         self.copy_btn.clicked.connect(self.copy_to_clipboard)
@@ -274,7 +287,7 @@ class ResultWindow(QWidget):
         self.replace_btn = QPushButton()
         self.replace_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.replace_btn.setObjectName("ActionOverlayBtn")
-        self.replace_btn.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogOkButton))
+        self.replace_btn.setIcon(qta.icon('fa5s.check', color='white'))
         self.replace_btn.setFixedSize(32, 32)
         self.replace_btn.setToolTip("Replace selection in app")
         self.replace_btn.clicked.connect(self.replace_and_paste)
@@ -306,6 +319,7 @@ class ResultWindow(QWidget):
         margin = 20
         w = 80
         h = 40
+        # Position overlay buttons relative to stack's first page (results)
         self.overlay_widget.setGeometry(
             self.width() - w - margin,
             self.height() - h - 50, # Adjust for bottom bar
@@ -315,22 +329,61 @@ class ResultWindow(QWidget):
         self.overlay_widget.raise_()
 
     def set_text(self, text=""):
+        self._load_llm_client() # Reload in case settings changed
         self.apply_theme()
         self.show()
         self.raise_()
         self.activateWindow()
         self.overlay_widget.raise_() 
 
-    def title_mouse_press(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = event.globalPosition().toPoint() - self.pos()
+    def _load_llm_client(self):
+        self.config = ConfigManager.load_config()
+        self.client = LLMClient(
+            provider=self.config["provider"],
+            base_url=self.config["base_url"],
+            api_key=self.config["api_key"],
+            model=self.config["model"]
+        )
+        if hasattr(self, 'model_combo'):
+            self._refresh_models()
 
-    def title_mouse_move(self, event):
-        if event.buttons() & Qt.MouseButton.LeftButton and self._drag_pos:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
+    def _refresh_models(self):
+        self.model_combo.clear()
+        if self.config["provider"] == "ollama":
+            models = get_available_models(self.config["base_url"])
+            if models:
+                self.model_combo.addItems([m.capitalize() for m in models])
+                # Try to select the one from config if it exists
+                index = self.model_combo.findText(self.config["model"].capitalize())
+                if index >= 0: self.model_combo.setCurrentIndex(index)
+            else:
+                self.model_combo.addItem(self.config["model"].capitalize())
+        else:
+            # For custom providers, just show the model from settings
+            self.model_combo.addItem(self.config["model"].capitalize())
+            self.model_combo.setEnabled(False) # Locked to settings choice
 
-    def title_mouse_release(self, event):
-        self._drag_pos = None
+    def open_settings(self):
+        self.stack.setCurrentWidget(self.settings_view)
+        self.overlay_widget.hide()
+
+    def close_settings(self):
+        self._load_llm_client()
+        self.stack.setCurrentWidget(self.content_widget)
+        self.overlay_widget.show()
+        self.overlay_widget.raise_()
+
+    def show_internal_message(self, title, text, icon_type="info"):
+        self._prev_stack_index = self.stack.currentIndex()
+        self.message_view.set_message(title, text, icon_type)
+        self.stack.setCurrentWidget(self.message_view)
+        self.overlay_widget.hide()
+
+    def close_internal_message(self):
+        self.stack.setCurrentIndex(self._prev_stack_index)
+        if self.stack.currentIndex() == 0: # Results view
+            self.overlay_widget.show()
+            self.overlay_widget.raise_()
 
     def start_generation(self):
         captured_text = ""
@@ -342,21 +395,34 @@ class ResultWindow(QWidget):
             pyautogui.hotkey("ctrl", "c")
             time.sleep(0.25)
             captured_text = pyperclip.paste().strip()
+        except KeyboardInterrupt:
+            # Handle user interruption (e.g. Ctrl+C in terminal)
+            print("Capture interrupted by user")
+            captured_text = ""
+        except Exception as e:
+            print(f"Error during capture: {e}")
+            captured_text = ""
         finally:
             self._is_capturing = False
-            self.show()
-            self.raise_()
-            self.activateWindow()
-            self.overlay_widget.raise_()
-
+            # We don't show() here, we wait for the check
+        
         if not captured_text:
-            self.text_display.setPlainText("Please select text first.")
+            self.show_internal_message("No Text Captured", "Please select some text first.")
+            self.show()
             return
 
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.overlay_widget.raise_()
+
         self.original_text = captured_text
-        # Map capitalized display names back to lowercase keys
+        # Map capitalized display names back to lowercase keys (for Ollama)
         style_key = self.style_combo.currentText().lower()
-        model_name = self.model_combo.currentText().lower()
+        
+        # If model_combo is enabled (Ollama), use its value, otherwise use client's default
+        if self.model_combo.isEnabled():
+            self.client.model = self.model_combo.currentText().lower()
         
         prompt = get_prompt(style_key, self.original_text)
         self.text_display.clear()
@@ -365,7 +431,7 @@ class ResultWindow(QWidget):
         self.loading_overlay.show()
         self.loading_overlay.raise_()
 
-        self.worker = WorkerThread(self.client, model_name, prompt)
+        self.worker = WorkerThread(self.client, prompt)
         self.worker.finished.connect(self.handle_result)
         self.worker.start()
 
@@ -387,8 +453,7 @@ class ResultWindow(QWidget):
         text = self.text_display.toPlainText()
         if text:
             pyperclip.copy(text)
-            self.hide()
-            if self.floating_btn: self.floating_btn.show()
+            # No longer hiding window since floating button is gone
 
     def replace_and_paste(self):
         text = self.text_display.toPlainText()
@@ -397,4 +462,17 @@ class ResultWindow(QWidget):
         self.hide()
         time.sleep(0.1)
         pyautogui.hotkey("ctrl", "v")
-        if self.floating_btn: self.floating_btn.show()
+        self.show() # Return focus to window
+
+    def quit_app(self):
+        """Fully stop the system."""
+        self._is_quitting = True
+        QApplication.instance().quit()
+
+    def closeEvent(self, event):
+        """Override the close event (cancel button) to minimize the UI, unless quitting."""
+        if self._is_quitting:
+            event.accept()
+        else:
+            event.ignore()
+            self.showMinimized()

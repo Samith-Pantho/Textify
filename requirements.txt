@@ -4,3 +4,4 @@ requests
 pyautogui
 pynput
 keyboard
+qtawesome
